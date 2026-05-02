@@ -26,6 +26,11 @@ struct Options {
     var settleRetries = 24          // 24 × 250ms = 6s budget per page
     var startDelayMs = 3000
     var maxHeight = 1999            // matches betteria's sips threshold (Phase 1)
+    var autoCropHeader = true       // scan page 1 for the line below Kindle's title header
+    var cropTop = 0                 // pixels (in output coord space, after resize)
+    var cropBottom = 0
+    var cropLeft = 0
+    var cropRight = 0
     var pdf = true
     var pdfPath = ""                // empty → <outputDir>/book.pdf
     var dryRun = false
@@ -43,6 +48,11 @@ func parseArgs() -> Options {
         case "--settle-ms":            opts.settleMs = Int(next() ?? "") ?? opts.settleMs
         case "--start-delay-ms":       opts.startDelayMs = Int(next() ?? "") ?? opts.startDelayMs
         case "--max-height":           opts.maxHeight = Int(next() ?? "") ?? opts.maxHeight
+        case "--no-auto-crop-header":  opts.autoCropHeader = false
+        case "--crop-top":             opts.cropTop = Int(next() ?? "") ?? opts.cropTop
+        case "--crop-bottom":          opts.cropBottom = Int(next() ?? "") ?? opts.cropBottom
+        case "--crop-left":            opts.cropLeft = Int(next() ?? "") ?? opts.cropLeft
+        case "--crop-right":           opts.cropRight = Int(next() ?? "") ?? opts.cropRight
         case "--no-pdf":               opts.pdf = false
         case "--pdf-path":             opts.pdfPath = next() ?? opts.pdfPath
         case "--dry-run":              opts.dryRun = true
@@ -82,6 +92,12 @@ func printUsage() {
       --settle-ms MS          ms between settle-check captures (default: 250)
       --start-delay-ms MS     pause before first capture (default: 3000)
       --max-height PX         downsample so output height ≤ PX (default: 1999, 0 to disable)
+      --no-auto-crop-header   disable auto-detect of the horizontal line below
+                              Kindle's book-title header (default: enabled)
+      --crop-top PX           manual top crop, overrides auto-detect (default: 0)
+      --crop-bottom PX        pixels to crop from the bottom (default: 0)
+      --crop-left PX          pixels to crop from the left (default: 0)
+      --crop-right PX         pixels to crop from the right (default: 0)
       --no-pdf                skip merging the captured PNGs into a PDF
       --pdf-path PATH         PDF output path (default: <outputDir>/book.pdf)
       --dry-run               capture page 1 only, then exit
@@ -263,6 +279,80 @@ func sha256(of data: Data) -> String {
     SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
 }
 
+// MARK: - Header-line auto-detect
+
+func renderRGBA(_ image: CGImage) -> (Data, Int)? {
+    let w = image.width
+    let h = image.height
+    let bpr = w * 4
+    var data = Data(count: w * h * 4)
+    let cs = CGColorSpaceCreateDeviceRGB()
+    let bi = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    let ok = data.withUnsafeMutableBytes { (ptr: UnsafeMutableRawBufferPointer) -> Bool in
+        guard let ctx = CGContext(
+            data: ptr.baseAddress, width: w, height: h,
+            bitsPerComponent: 8, bytesPerRow: bpr,
+            space: cs, bitmapInfo: bi
+        ) else { return false }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return true
+    }
+    return ok ? (data, bpr) : nil
+}
+
+// Scan the top 30% of the image for horizontal "lines": rows whose sampled
+// pixels are uniformly mid-gray (clearly not white, clearly not solid dark,
+// very low variance across the row). Return the y-index just past the lowest
+// such line, or nil if no line is found.
+func detectHeaderEnd(_ image: CGImage) -> Int? {
+    let w = image.width
+    let h = image.height
+    let scanLimit = h * 30 / 100
+    guard let (data, bpr) = renderRGBA(image) else { return nil }
+
+    return data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Int? in
+        guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+
+        let sampleStride = max(1, w / 100)
+        var lastLineY: Int? = nil
+        for y in 0..<scanLimit {
+            var sumLum = 0, minLum = 255, maxLum = 0, n = 0
+            var x = 0
+            while x < w {
+                let i = y * bpr + x * 4
+                let lum = (Int(base[i]) + Int(base[i + 1]) + Int(base[i + 2])) / 3
+                sumLum += lum
+                if lum < minLum { minLum = lum }
+                if lum > maxLum { maxLum = lum }
+                n += 1
+                x += sampleStride
+            }
+            let avg = sumLum / max(1, n)
+            let range = maxLum - minLum
+            // "Line": uniform color (range < 30) that's clearly grey, not white
+            // (avg < 230) and not in the dark macOS-titlebar band (avg > 120).
+            if avg > 120 && avg < 230 && range < 30 {
+                lastLineY = y
+            }
+        }
+        return lastLineY.map { $0 + 1 }
+    }
+}
+
+// MARK: - Crop
+
+func crop(_ image: CGImage, top: Int, bottom: Int, left: Int, right: Int) -> CGImage {
+    if top == 0 && bottom == 0 && left == 0 && right == 0 { return image }
+    let w = image.width
+    let h = image.height
+    let x = max(0, left)
+    let y = max(0, top)
+    let cropW = max(1, w - x - max(0, right))
+    let cropH = max(1, h - y - max(0, bottom))
+    if x + cropW > w || y + cropH > h { return image }   // crop too aggressive
+    return image.cropping(to: CGRect(x: x, y: y, width: cropW, height: cropH)) ?? image
+}
+
 // MARK: - PDF assembly
 
 func writePDF(from pngFiles: [URL], to output: URL) -> Bool {
@@ -309,13 +399,19 @@ guard let ctx = buildCaptureContext(windowID: win.id, maxHeight: opts.maxHeight)
 }
 log("capture size: \(ctx.config.width)×\(ctx.config.height) px")
 
+// Effective top crop. May be updated after page-1 detection. Other crop edges
+// come straight from opts.
+var effectiveCropTop = opts.cropTop
+
 func processedPNG(from raw: CGImage) -> (Data, String, Int, Int)? {
-    guard let data = pngData(from: raw) else { return nil }
-    return (data, sha256(of: data), raw.width, raw.height)
+    let img = crop(raw, top: effectiveCropTop, bottom: opts.cropBottom,
+                        left: opts.cropLeft, right: opts.cropRight)
+    guard let data = pngData(from: img) else { return nil }
+    return (data, sha256(of: data), img.width, img.height)
 }
 
-func captureSettled() -> (Data, String, Int, Int)? {
-    var last: (Data, String, Int, Int)? = nil
+func captureSettled() -> (CGImage, Data, String, Int, Int)? {
+    var last: (CGImage, Data, String, Int, Int)? = nil
     for attempt in 0..<opts.settleRetries {
         guard let raw = captureImage(ctx) else {
             log("capture failed (attempt \(attempt + 1))")
@@ -325,8 +421,9 @@ func captureSettled() -> (Data, String, Int, Int)? {
             log("PNG encode failed (attempt \(attempt + 1))")
             return nil
         }
-        if let prev = last, prev.1 == cur.1 { return cur }
-        last = cur
+        let entry = (raw, cur.0, cur.1, cur.2, cur.3)
+        if let prev = last, prev.2 == entry.2 { return entry }
+        last = entry
         usleep(UInt32(opts.settleMs) * 1000)
     }
     log("warning: page didn't fully settle in \(opts.settleRetries * opts.settleMs)ms; using last frame")
@@ -344,9 +441,30 @@ func commitPage(_ num: Int, data: Data) -> String {
 }
 
 // Page 1
-guard let (firstData, firstHash, firstW, firstH) = captureSettled() else {
+guard let (firstRaw, firstDataInitial, firstHashInitial, firstWInitial, firstHInitial) = captureSettled() else {
     die("failed to capture first page")
 }
+
+var firstData = firstDataInitial
+var firstHash = firstHashInitial
+var firstW = firstWInitial
+var firstH = firstHInitial
+
+if opts.autoCropHeader && opts.cropTop == 0 {
+    if let detected = detectHeaderEnd(firstRaw) {
+        effectiveCropTop = detected
+        log("auto-detected header line at y=\(detected); cropping above it")
+        if let re = processedPNG(from: firstRaw) {
+            firstData = re.0
+            firstHash = re.1
+            firstW = re.2
+            firstH = re.3
+        }
+    } else {
+        log("auto-crop: no header line found in top 30%; not cropping (use --crop-top to set manually)")
+    }
+}
+
 let firstPath = commitPage(1, data: firstData)
 log("page 0001 → \(firstPath) (\(firstW)×\(firstH) px)")
 
@@ -365,7 +483,7 @@ while pageNum <= opts.maxPages {
         usleep(300_000)
     }
     sendKey(opts.advanceKey)
-    guard let (data, h, _, _) = captureSettled() else {
+    guard let (_, data, h, _, _) = captureSettled() else {
         log("capture failed at page \(pageNum); stopping")
         break
     }
