@@ -14,6 +14,7 @@ import AppKit
 import CryptoKit
 import ApplicationServices
 import ScreenCaptureKit
+import PDFKit
 
 // MARK: - Options
 
@@ -25,6 +26,8 @@ struct Options {
     var settleRetries = 24          // 24 × 250ms = 6s budget per page
     var startDelayMs = 3000
     var maxHeight = 1999            // matches betteria's sips threshold (Phase 1)
+    var pdf = true
+    var pdfPath = ""                // empty → <outputDir>/book.pdf
     var dryRun = false
 }
 
@@ -40,6 +43,8 @@ func parseArgs() -> Options {
         case "--settle-ms":            opts.settleMs = Int(next() ?? "") ?? opts.settleMs
         case "--start-delay-ms":       opts.startDelayMs = Int(next() ?? "") ?? opts.startDelayMs
         case "--max-height":           opts.maxHeight = Int(next() ?? "") ?? opts.maxHeight
+        case "--no-pdf":               opts.pdf = false
+        case "--pdf-path":             opts.pdfPath = next() ?? opts.pdfPath
         case "--dry-run":              opts.dryRun = true
         case "--key":
             switch next() ?? "" {
@@ -77,6 +82,8 @@ func printUsage() {
       --settle-ms MS          ms between settle-check captures (default: 250)
       --start-delay-ms MS     pause before first capture (default: 3000)
       --max-height PX         downsample so output height ≤ PX (default: 1999, 0 to disable)
+      --no-pdf                skip merging the captured PNGs into a PDF
+      --pdf-path PATH         PDF output path (default: <outputDir>/book.pdf)
       --dry-run               capture page 1 only, then exit
       -h, --help              show this help
 
@@ -198,15 +205,15 @@ func buildCaptureContext(windowID: CGWindowID, maxHeight: Int) -> CaptureContext
             let filter = SCContentFilter(desktopIndependentWindow: window)
             let config = SCStreamConfiguration()
             let scale = NSScreen.main?.backingScaleFactor ?? 2.0
-            var width = Int(window.frame.width * scale)
-            var height = Int(window.frame.height * scale)
-            if maxHeight > 0 && height > maxHeight {
-                let ratio = Double(maxHeight) / Double(height)
-                width = Int((Double(width) * ratio).rounded())
-                height = maxHeight
+            var w = Int(window.frame.width * scale)
+            var h = Int(window.frame.height * scale)
+            if maxHeight > 0 && h > maxHeight {
+                let ratio = Double(maxHeight) / Double(h)
+                w = Int((Double(w) * ratio).rounded())
+                h = maxHeight
             }
-            config.width = max(width, 1)
-            config.height = max(height, 1)
+            config.width = max(w, 1)
+            config.height = max(h, 1)
             config.showsCursor = false
             config.capturesAudio = false
             ctx = CaptureContext(filter: filter, config: config)
@@ -256,6 +263,27 @@ func sha256(of data: Data) -> String {
     SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
 }
 
+// MARK: - PDF assembly
+
+func writePDF(from pngFiles: [URL], to output: URL) -> Bool {
+    let document = PDFDocument()
+    var i = 0
+    for url in pngFiles {
+        guard let image = NSImage(contentsOf: url) else {
+            log("PDF: skipping unreadable \(url.lastPathComponent)")
+            continue
+        }
+        guard let page = PDFPage(image: image) else {
+            log("PDF: failed to create page for \(url.lastPathComponent)")
+            continue
+        }
+        document.insert(page, at: i)
+        i += 1
+    }
+    if i == 0 { return false }
+    return document.write(to: output)
+}
+
 // MARK: - Main
 
 let opts = parseArgs()
@@ -281,20 +309,24 @@ guard let ctx = buildCaptureContext(windowID: win.id, maxHeight: opts.maxHeight)
 }
 log("capture size: \(ctx.config.width)×\(ctx.config.height) px")
 
-func captureSettled() -> (Data, String)? {
-    var last: (Data, String)? = nil
+func processedPNG(from raw: CGImage) -> (Data, String, Int, Int)? {
+    guard let data = pngData(from: raw) else { return nil }
+    return (data, sha256(of: data), raw.width, raw.height)
+}
+
+func captureSettled() -> (Data, String, Int, Int)? {
+    var last: (Data, String, Int, Int)? = nil
     for attempt in 0..<opts.settleRetries {
-        guard let img = captureImage(ctx) else {
+        guard let raw = captureImage(ctx) else {
             log("capture failed (attempt \(attempt + 1))")
             return nil
         }
-        guard let data = pngData(from: img) else {
+        guard let cur = processedPNG(from: raw) else {
             log("PNG encode failed (attempt \(attempt + 1))")
             return nil
         }
-        let h = sha256(of: data)
-        if let prev = last, prev.1 == h { return (data, h) }
-        last = (data, h)
+        if let prev = last, prev.1 == cur.1 { return cur }
+        last = cur
         usleep(UInt32(opts.settleMs) * 1000)
     }
     log("warning: page didn't fully settle in \(opts.settleRetries * opts.settleMs)ms; using last frame")
@@ -312,9 +344,11 @@ func commitPage(_ num: Int, data: Data) -> String {
 }
 
 // Page 1
-guard let (firstData, firstHash) = captureSettled() else { die("failed to capture first page") }
+guard let (firstData, firstHash, firstW, firstH) = captureSettled() else {
+    die("failed to capture first page")
+}
 let firstPath = commitPage(1, data: firstData)
-log("page 0001 → \(firstPath)")
+log("page 0001 → \(firstPath) (\(firstW)×\(firstH) px)")
 
 if opts.dryRun {
     log("dry-run complete")
@@ -331,7 +365,7 @@ while pageNum <= opts.maxPages {
         usleep(300_000)
     }
     sendKey(opts.advanceKey)
-    guard let (data, h) = captureSettled() else {
+    guard let (data, h, _, _) = captureSettled() else {
         log("capture failed at page \(pageNum); stopping")
         break
     }
@@ -349,4 +383,24 @@ if pageNum > opts.maxPages {
     log("hit --max-pages limit (\(opts.maxPages)); stopping")
 }
 
-log("done — captured \(pageNum - 1) pages to \(opts.outputDir)")
+let captured = pageNum - 1
+log("done — captured \(captured) pages to \(opts.outputDir)")
+
+if opts.pdf && captured > 0 {
+    let dirURL = URL(fileURLWithPath: opts.outputDir)
+    let pngURLs = ((try? FileManager.default.contentsOfDirectory(
+        at: dirURL, includingPropertiesForKeys: nil
+    )) ?? [])
+        .filter { $0.lastPathComponent.hasPrefix("page_") && $0.pathExtension == "png" }
+        .sorted { $0.lastPathComponent < $1.lastPathComponent }
+
+    let pdfPath = opts.pdfPath.isEmpty ? "\(opts.outputDir)/book.pdf" : opts.pdfPath
+    let pdfURL = URL(fileURLWithPath: pdfPath)
+    log("merging \(pngURLs.count) pages → \(pdfPath)")
+    if writePDF(from: pngURLs, to: pdfURL) {
+        let size = (try? FileManager.default.attributesOfItem(atPath: pdfPath)[.size] as? Int) ?? 0
+        log("PDF written (\(size / 1024 / 1024) MB)")
+    } else {
+        log("PDF write failed")
+    }
+}
